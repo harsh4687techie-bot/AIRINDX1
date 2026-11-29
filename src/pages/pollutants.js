@@ -16,8 +16,21 @@ import {
   calculateWhoGuidelineComparison,
   getStandardDisplayLabel,
 } from '../utils/formatters.js';
+import { runContainerCleanup } from '../utils/lifecycle.js';
 
-export async function renderPollutants(container) {
+const containerLifecycles = new WeakMap();
+
+async function renderPollutantsView({ container, entry, generation, wasConnected }) {
+  const isLifecycleActive = () =>
+    entry.generation === generation &&
+    entry.disposedGeneration < generation &&
+    (!wasConnected || container.isConnected);
+
+  if (!isLifecycleActive()) return;
+
+  const seq = ++entry.seq;
+  const isStale = () => !isLifecycleActive() || entry.seq !== seq;
+
   container.innerHTML = renderLoadingState('Loading pollutant speciation & sub-index breakdown...');
   const state = appState.getState();
 
@@ -38,14 +51,19 @@ export async function renderPollutants(container) {
       }),
     ]);
   } catch (err) {
+    if (isStale()) return;
     container.innerHTML = renderErrorState({
       title: 'Unable to Load Pollutant Data',
       message: err.message,
       retryId: 'retryPollutantsBtn',
     });
-    container.querySelector('#retryPollutantsBtn')?.addEventListener('click', () => renderPollutants(container));
-    return () => {};
+    container.querySelector('#retryPollutantsBtn')?.addEventListener('click', () => {
+      renderPollutantsView({ container, entry, generation, wasConnected });
+    });
+    return;
   }
+
+  if (isStale()) return;
 
   const pollutants = pollPayload.pollutants || [];
   const selectedId = pollutants.some((p) => p.id === state.selectedPollutant)
@@ -241,7 +259,7 @@ export async function renderPollutants(container) {
       const id = card.getAttribute('data-pollutant-id');
       if (id) {
         appState.setState({ selectedPollutant: id });
-        renderPollutants(container);
+        renderPollutantsView({ container, entry, generation, wasConnected });
       }
     };
     card.addEventListener('click', selectCard);
@@ -277,6 +295,25 @@ export async function renderPollutants(container) {
 
   pmSlider?.addEventListener('input', updateSim);
   gasSlider?.addEventListener('input', updateSim);
+}
 
-  return () => {};
+export async function renderPollutants(container) {
+  runContainerCleanup(container);
+  let entry = containerLifecycles.get(container);
+  if (!entry) {
+    entry = { seq: 0, generation: 0, disposedGeneration: -1 };
+    containerLifecycles.set(container, entry);
+  }
+
+  const generation = ++entry.generation;
+  const wasConnected = Boolean(container?.isConnected);
+
+  const cleanup = () => {
+    if (entry.generation !== generation || entry.disposedGeneration >= generation) return;
+    entry.disposedGeneration = generation;
+    entry.seq += 1;
+  };
+
+  await renderPollutantsView({ container, entry, generation, wasConnected });
+  return cleanup;
 }

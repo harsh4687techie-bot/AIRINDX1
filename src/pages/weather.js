@@ -10,8 +10,21 @@ import { appState } from '../state/appState.js';
 import { renderLoadingState, renderErrorState, renderProvenanceStrip } from '../components/States.js';
 import { renderIcon } from '../components/Icons.js';
 import { escapeHtml } from '../utils/sanitize.js';
+import { runContainerCleanup } from '../utils/lifecycle.js';
 
-export async function renderWeather(container) {
+const containerLifecycles = new WeakMap();
+
+async function renderWeatherView({ container, entry, generation, wasConnected }) {
+  const isLifecycleActive = () =>
+    entry.generation === generation &&
+    entry.disposedGeneration < generation &&
+    (!wasConnected || container.isConnected);
+
+  if (!isLifecycleActive()) return;
+
+  const seq = ++entry.seq;
+  const isStale = () => !isLifecycleActive() || entry.seq !== seq;
+
   container.innerHTML = renderLoadingState('Loading meteorological observations...');
   const state = appState.getState();
 
@@ -19,14 +32,19 @@ export async function renderWeather(container) {
   try {
     weatherPayload = await apiClient.getWeather({ stationId: state.selectedStationId });
   } catch (err) {
+    if (isStale()) return;
     container.innerHTML = renderErrorState({
       title: 'Unable to Load Weather Data',
       message: err.message,
       retryId: 'retryWeatherBtn',
     });
-    container.querySelector('#retryWeatherBtn')?.addEventListener('click', () => renderWeather(container));
-    return () => { };
+    container.querySelector('#retryWeatherBtn')?.addEventListener('click', () => {
+      renderWeatherView({ container, entry, generation, wasConnected });
+    });
+    return;
   }
+
+  if (isStale()) return;
 
   const w = weatherPayload.weather;
   const corr = weatherPayload.hourlyCorrelation || [];
@@ -268,6 +286,25 @@ export async function renderWeather(container) {
     if (pm10El) pm10El.textContent = `-${Math.min(96, 40 + val * 1.4).toFixed(1)}%`;
     if (pm25El) pm25El.textContent = `-${Math.min(88, 25 + val * 1.15).toFixed(1)}%`;
   });
+}
 
-  return () => { };
+export async function renderWeather(container) {
+  runContainerCleanup(container);
+  let entry = containerLifecycles.get(container);
+  if (!entry) {
+    entry = { seq: 0, generation: 0, disposedGeneration: -1 };
+    containerLifecycles.set(container, entry);
+  }
+
+  const generation = ++entry.generation;
+  const wasConnected = Boolean(container?.isConnected);
+
+  const cleanup = () => {
+    if (entry.generation !== generation || entry.disposedGeneration >= generation) return;
+    entry.disposedGeneration = generation;
+    entry.seq += 1;
+  };
+
+  await renderWeatherView({ container, entry, generation, wasConnected });
+  return cleanup;
 }

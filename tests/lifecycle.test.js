@@ -5,6 +5,7 @@ import * as GlobeModule from '../src/components/GlobeScene.js';
 import * as SatelliteModule from '../src/services/satelliteLayer.js';
 import { apiClient } from '../src/services/apiClient.js';
 import { renderExploreMap } from '../src/pages/exploreMap.js';
+import { renderLiveDashboard } from '../src/pages/liveDashboard.js';
 
 describe('container lifecycle cleanup registry', () => {
   beforeEach(() => {
@@ -178,5 +179,128 @@ describe('container lifecycle cleanup registry', () => {
     await new Promise((r) => setTimeout(r, 15));
 
     expect(resultEl?.textContent).toBe('Querying Copernicus CAMS atmospheric column via Open-Meteo...');
+  });
+
+  it('disposes latest Explore Map globe cleanup exactly once on route unmount after filter rerenders', async () => {
+    const firstGlobeCleanup = vi.fn();
+    const filteredGlobeCleanup = vi.fn();
+    vi.spyOn(GlobeModule, 'mountGlobeScene')
+      .mockReturnValueOnce(firstGlobeCleanup)
+      .mockReturnValueOnce(filteredGlobeCleanup);
+
+    const container = document.createElement('main');
+    document.body.appendChild(container);
+
+    const outerCleanup = await renderExploreMap(container);
+    registerContainerCleanup(container, outerCleanup);
+
+    expect(GlobeModule.mountGlobeScene).toHaveBeenCalledTimes(1);
+    expect(firstGlobeCleanup).not.toHaveBeenCalled();
+
+    const countrySelect = container.querySelector('#mapCountryFilter');
+    countrySelect.value = 'India';
+    countrySelect.dispatchEvent(new Event('change', { bubbles: true }));
+    await new Promise((r) => setTimeout(r, 25));
+
+    expect(GlobeModule.mountGlobeScene).toHaveBeenCalledTimes(2);
+    expect(firstGlobeCleanup).toHaveBeenCalledTimes(1);
+    expect(filteredGlobeCleanup).not.toHaveBeenCalled();
+
+    // Simulate navigating away via main.js router unmount
+    runContainerCleanup(container);
+    expect(filteredGlobeCleanup).toHaveBeenCalledTimes(1);
+
+    // Calling unmount / outer cleanup again stays strictly idempotent
+    runContainerCleanup(container);
+    outerCleanup();
+    expect(filteredGlobeCleanup).toHaveBeenCalledTimes(1);
+  });
+
+  it('disposes latest Live Dashboard globe cleanup exactly once on route unmount after retry recovery', async () => {
+    const retryGlobeCleanup = vi.fn();
+    const mountSpy = vi.spyOn(GlobeModule, 'mountGlobeScene').mockReturnValue(retryGlobeCleanup);
+    const currentSpy = vi
+      .spyOn(apiClient, 'getCurrentAQI')
+      .mockRejectedValueOnce(new Error('Initial telemetry failure'));
+
+    const container = document.createElement('main');
+    document.body.appendChild(container);
+
+    const outerCleanup = await renderLiveDashboard(container);
+    registerContainerCleanup(container, outerCleanup);
+
+    expect(mountSpy).not.toHaveBeenCalled();
+    currentSpy.mockRestore();
+
+    container.querySelector('#retryDashboardBtn')?.click();
+    await new Promise((r) => setTimeout(r, 25));
+
+    expect(mountSpy).toHaveBeenCalledTimes(1);
+    expect(retryGlobeCleanup).not.toHaveBeenCalled();
+
+    // Unmount route after retry succeeded
+    runContainerCleanup(container);
+    expect(retryGlobeCleanup).toHaveBeenCalledTimes(1);
+
+    outerCleanup();
+    expect(retryGlobeCleanup).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not mount a Live Dashboard globe scene if unmounted while telemetry fetch is pending', async () => {
+    const mountSpy = vi.spyOn(GlobeModule, 'mountGlobeScene');
+    let resolveCurrent;
+    vi.spyOn(apiClient, 'getCurrentAQI').mockImplementation(
+      () =>
+        new Promise((res) => {
+          resolveCurrent = res;
+        })
+    );
+
+    const container = document.createElement('main');
+    document.body.appendChild(container);
+
+    const pendingRender = renderLiveDashboard(container);
+    container.remove();
+
+    resolveCurrent({
+      status: 'ok',
+      station: {
+        stationId: 'IND-MH-MUM-BKC04',
+        cityId: 'mumbai-in',
+        name: 'BKC-04',
+        city: 'Mumbai',
+        state: 'Maharashtra',
+        country: 'India',
+        lat: 19.0657,
+        lon: 72.8687,
+        aqi: 168,
+        dominantPollutant: 'PM25',
+        methodology: 'CPCB_NAQI',
+        category: { hex: '#F2994A', label: 'Moderately Polluted' },
+        pollutants: { pm25: { value: 78.4, unit: 'µg/m³' }, pm10: { value: 142, unit: 'µg/m³' } },
+        weather: {
+          temperatureC: 31,
+          feelsLikeC: 34,
+          dewPointC: 22,
+          humidityPct: 68,
+          windSpeedKmh: 14,
+          windCardinal: 'NW',
+          windDirectionDeg: 310,
+          uvIndex: 6,
+          pressureHpa: 1011,
+          visibilityKm: 6,
+          pblHeightM: 920,
+          condition: 'Haze',
+        },
+        dataType: 'simulated',
+        source: 'Mock',
+        timestamp: '2026-11-25T01:00:00+05:30',
+      },
+      cityStations: [],
+    });
+
+    const cleanup = await pendingRender;
+    expect(mountSpy).not.toHaveBeenCalled();
+    cleanup();
   });
 });

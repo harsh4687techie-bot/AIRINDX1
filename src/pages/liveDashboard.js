@@ -25,7 +25,15 @@ import { runContainerCleanup } from '../utils/lifecycle.js';
 
 const PRIORITY_POLLUTANT_IDS = ['pm25', 'pm10', 'no2', 'so2', 'co', 'o3'];
 const DASHBOARD_TIMEFRAMES = ['24h', '7d', '30d', '90d'];
-const activeDashboardCleanups = new WeakMap();
+const containerLifecycles = new WeakMap();
+
+function disposeActiveView(entry) {
+  if (typeof entry?.activeViewCleanup === 'function') {
+    const disposeView = entry.activeViewCleanup;
+    entry.activeViewCleanup = null;
+    disposeView();
+  }
+}
 
 function getAqiDashOffset(aqi) {
   const pct = Math.min(1, Math.max(0, (aqi || 0) / 500));
@@ -654,9 +662,11 @@ function bindDashboardInteractions({
   });
 
   // Inline Copilot quick questions & form
+  let briefingRequestSeq = 0;
   const runBriefingQuestion = async (questionText) => {
     const box = container.querySelector('#dashBriefingBox');
     if (!box || isDisposedFn()) return;
+    const seq = ++briefingRequestSeq;
     box.innerHTML = '<div class="font-label-micro text-xs text-aqi-good">Analyzing station telemetry...</div>';
     try {
       const res = await apiClient.sendAIMessage({
@@ -664,7 +674,7 @@ function bindDashboardInteractions({
         stationId: station.stationId,
         standard: aqiStandard,
       });
-      if (isDisposedFn()) return;
+      if (isDisposedFn() || seq !== briefingRequestSeq) return;
       if (res.status === 'error') {
         box.innerHTML = `<p class="text-aqi-poor">${escapeHtml(res.message)}</p>`;
         return;
@@ -675,7 +685,7 @@ function bindDashboardInteractions({
         <p class="text-white/80">${escapeHtml(res.sections.recommendations)}</p>
       `;
     } catch {
-      if (!isDisposedFn()) {
+      if (!isDisposedFn() && seq === briefingRequestSeq) {
         box.innerHTML = '<p class="text-aqi-poor">Copilot request failed. Please retry.</p>';
       }
     }
@@ -696,16 +706,23 @@ function bindDashboardInteractions({
 
   return () => {
     rangeRequestSeq += 1;
+    briefingRequestSeq += 1;
   };
 }
 
-export async function renderLiveDashboard(container) {
-  runContainerCleanup(container);
-  const prevSelfCleanup = activeDashboardCleanups.get(container);
-  if (typeof prevSelfCleanup === 'function') {
-    activeDashboardCleanups.delete(container);
-    prevSelfCleanup();
-  }
+async function renderLiveDashboardView({ container, entry, generation, wasConnected }) {
+  const isLifecycleActive = () =>
+    entry.generation === generation &&
+    entry.disposedGeneration < generation &&
+    (!wasConnected || container.isConnected);
+
+  if (!isLifecycleActive()) return;
+
+  disposeActiveView(entry);
+  const seq = ++entry.seq;
+  let viewDisposed = false;
+  const isStale = () => viewDisposed || !isLifecycleActive() || entry.seq !== seq;
+
   container.innerHTML = renderLoadingState('Loading station telemetry & environmental model...');
   const state = appState.getState();
 
@@ -729,16 +746,19 @@ export async function renderLiveDashboard(container) {
       apiClient.getMonitoringStations({ standard: state.aqiStandard }),
     ]);
   } catch (err) {
+    if (isStale()) return;
     container.innerHTML = renderErrorState({
       title: 'Unable to Load Live Dashboard',
       message: err.message || 'Telemetry request failed.',
       retryId: 'retryDashboardBtn',
     });
     container.querySelector('#retryDashboardBtn')?.addEventListener('click', () => {
-      renderLiveDashboard(container);
+      renderLiveDashboardView({ container, entry, generation, wasConnected });
     });
-    return () => {};
+    return;
   }
+
+  if (isStale()) return;
 
   const view = deriveDashboardViewModel({ currentPayload, historyPayload, stationsPayload });
 
@@ -753,15 +773,22 @@ export async function renderLiveDashboard(container) {
 
   // Dynamically load Three.js GlobeScene only on dashboard/map views
   const { mountGlobeScene } = await import('../components/GlobeScene.js');
-  const globeMount = container.querySelector('#dashboardGlobeMount');
-  const globeCleanup = globeMount
-    ? mountGlobeScene(globeMount, view.globeStations, {
-        focusLat: view.station.lat,
-        focusLon: view.station.lon,
-      })
-    : () => {};
+  if (isStale()) return;
 
-  let isDisposed = false;
+  const globeMount = container.querySelector('#dashboardGlobeMount');
+  const globeCleanup =
+    globeMount && container.contains(globeMount)
+      ? mountGlobeScene(globeMount, view.globeStations, {
+          focusLat: view.station.lat,
+          focusLon: view.station.lon,
+        })
+      : () => {};
+
+  if (isStale()) {
+    if (typeof globeCleanup === 'function') globeCleanup();
+    return;
+  }
+
   const cancelPendingRangeRequests = bindDashboardInteractions({
     container,
     station: view.station,
@@ -770,16 +797,36 @@ export async function renderLiveDashboard(container) {
     aqiStandard: state.aqiStandard,
     initialRange: state.historicalRange,
     globeCleanup,
-    isDisposedFn: () => isDisposed,
+    isDisposedFn: isStale,
   });
 
-  const cleanup = () => {
-    if (isDisposed) return;
-    isDisposed = true;
+  entry.activeViewCleanup = () => {
+    if (viewDisposed) return;
+    viewDisposed = true;
     cancelPendingRangeRequests();
-    activeDashboardCleanups.delete(container);
     if (typeof globeCleanup === 'function') globeCleanup();
   };
-  activeDashboardCleanups.set(container, cleanup);
+}
+
+export async function renderLiveDashboard(container) {
+  runContainerCleanup(container);
+  let entry = containerLifecycles.get(container);
+  if (!entry) {
+    entry = { seq: 0, generation: 0, disposedGeneration: -1, activeViewCleanup: null };
+    containerLifecycles.set(container, entry);
+  }
+
+  disposeActiveView(entry);
+  const generation = ++entry.generation;
+  const wasConnected = Boolean(container?.isConnected);
+
+  const cleanup = () => {
+    if (entry.generation !== generation || entry.disposedGeneration >= generation) return;
+    entry.disposedGeneration = generation;
+    entry.seq += 1;
+    disposeActiveView(entry);
+  };
+
+  await renderLiveDashboardView({ container, entry, generation, wasConnected });
   return cleanup;
 }

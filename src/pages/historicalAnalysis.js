@@ -6,23 +6,37 @@
  */
 
 import { apiClient } from '../services/apiClient.js';
+import { fetchStationCatalog } from '../services/telemetryCatalog.js';
 import { appState } from '../state/appState.js';
-import { STATIONS } from '../data/mock/index.js';
 import { buildLineSeriesChart } from '../components/Charts.js';
 import { renderIcon } from '../components/Icons.js';
 import { renderLoadingState, renderErrorState, renderProvenanceStrip } from '../components/States.js';
 import { escapeHtml } from '../utils/sanitize.js';
 import { downloadCsvFile } from '../utils/exportCsv.js';
 import { getStandardDisplayLabel } from '../utils/formatters.js';
+import { runContainerCleanup } from '../utils/lifecycle.js';
 
-export async function renderHistoricalAnalysis(container) {
+const containerLifecycles = new WeakMap();
+
+async function renderHistoricalAnalysisView({ container, entry, generation, wasConnected }) {
+  const isLifecycleActive = () =>
+    entry.generation === generation &&
+    entry.disposedGeneration < generation &&
+    (!wasConnected || container.isConnected);
+
+  if (!isLifecycleActive()) return;
+
+  const seq = ++entry.seq;
+  const isStale = () => !isLifecycleActive() || entry.seq !== seq;
+
   container.innerHTML = renderLoadingState('Loading historical telemetry series...');
   const state = appState.getState();
 
   let histPayload;
   let diurnal24h;
+  let stationCatalog;
   try {
-    [histPayload, diurnal24h] = await Promise.all([
+    [histPayload, diurnal24h, stationCatalog] = await Promise.all([
       apiClient.getHistoricalAQI({
         stationId: state.selectedStationId,
         range: state.historicalRange,
@@ -37,21 +51,32 @@ export async function renderHistoricalAnalysis(container) {
         standard: state.aqiStandard,
         metric: 'aqi',
       }),
+      fetchStationCatalog({ client: apiClient, standard: state.aqiStandard }),
     ]);
   } catch (err) {
+    if (isStale()) return;
     container.innerHTML = renderErrorState({
       title: 'Unable to Load Historical Analysis',
       message: err.message,
       retryId: 'retryHistoryBtn',
     });
-    container.querySelector('#retryHistoryBtn')?.addEventListener('click', () => renderHistoricalAnalysis(container));
-    return () => {};
+    container.querySelector('#retryHistoryBtn')?.addEventListener('click', () => {
+      renderHistoricalAnalysisView({ container, entry, generation, wasConnected });
+    });
+    return;
   }
 
-  const stdLabel = getStandardDisplayLabel(histPayload.standard, 'compact');
-  const metricUnit = histPayload.series[0]?.unit || stdLabel;
+  if (isStale()) return;
+
+  const series = Array.isArray(histPayload?.series) ? histPayload.series : [];
+  const anomalies = Array.isArray(histPayload?.anomalies) ? histPayload.anomalies : [];
+  const diurnalSeries = Array.isArray(diurnal24h?.series) ? diurnal24h.series : [];
+  const summary = histPayload?.summary || {};
+  const stations = stationCatalog?.stations || [];
+  const stdLabel = getStandardDisplayLabel(histPayload.standard || state.aqiStandard, 'compact');
+  const metricUnit = series[0]?.unit || stdLabel;
   const chartData = buildLineSeriesChart({
-    series: histPayload.series,
+    series,
     unitLabel: metricUnit,
     showWindOverlay: state.historicalMetric === 'aqi',
     thresholds:
@@ -82,30 +107,39 @@ export async function renderHistoricalAnalysis(container) {
     { key: 'wind', label: 'Wind Speed (km/h)' },
   ];
 
-  const stationOptions = STATIONS.map(
-    (st) =>
-      `<option value="${escapeHtml(st.stationId)}" ${
-        st.stationId === histPayload.stationId ? 'selected' : ''
-      }>${escapeHtml(st.city)} — ${escapeHtml(st.name)}</option>`
-  ).join('');
+  const activeStationId = histPayload.stationId || state.selectedStationId;
+  const stationOptions =
+    stations.length > 0
+      ? stations
+          .map(
+            (st) =>
+              `<option value="${escapeHtml(st.stationId)}" ${
+                st.stationId === activeStationId ? 'selected' : ''
+              }>${escapeHtml(st.city)} — ${escapeHtml(st.name)}</option>`
+          )
+          .join('')
+      : '<option value="">No stations available</option>';
 
-  const diurnalCellsHtml = diurnal24h.series
-    .map((pt) => {
-      const bg = pt.category?.hex || '#B9ED73';
-      return `
+  const diurnalCellsHtml =
+    diurnalSeries.length > 0
+      ? diurnalSeries
+          .map((pt) => {
+            const bg = pt.category?.hex || '#B9ED73';
+            return `
         <div class="flex flex-col items-center p-2 rounded-lg bg-surface-container-low">
-          <span class="font-label-micro text-[10px] text-text-muted">${escapeHtml(pt.label.slice(0, 2))}h</span>
+          <span class="font-label-micro text-[10px] text-text-muted">${escapeHtml(String(pt.label || '').slice(0, 2))}h</span>
           <div class="w-full h-8 rounded mt-1 flex items-center justify-center font-label-micro text-[10px] text-on-surface font-bold" style="background-color: ${escapeHtml(bg)}40;">
             ${escapeHtml(pt.aqi ?? '—')}
           </div>
         </div>
       `;
-    })
-    .join('');
+          })
+          .join('')
+      : '<p class="col-span-full font-body-sm text-xs text-text-muted">No 24-hour diurnal cycle samples available.</p>';
 
   const anomaliesHtml =
-    histPayload.anomalies.length > 0
-      ? histPayload.anomalies
+    anomalies.length > 0
+      ? anomalies
           .map(
             (a) => `
           <div class="p-3 rounded-xl bg-pearl-bg border border-border-subtle flex items-center justify-between gap-2">
@@ -130,12 +164,12 @@ export async function renderHistoricalAnalysis(container) {
             dataType: histPayload.dataType,
             source: histPayload.source,
             timestamp: histPayload.timestamp,
-            standard: `${stdLabel} • ${histPayload.averagingPeriod}`,
+            standard: `${stdLabel} • ${histPayload.averagingPeriod || '24-hour'}`,
           })}
         </div>
 
         <div class="flex flex-wrap items-center gap-3">
-          <select id="histStationSelect" aria-label="Select Station" class="bg-surface-container-low border border-border-subtle rounded-xl px-3.5 py-2 font-body-sm text-xs text-on-surface">
+          <select id="histStationSelect" aria-label="Select Station" class="bg-surface-container-low border border-border-subtle rounded-xl px-3.5 py-2 font-body-sm text-xs text-on-surface disabled:opacity-60" ${stations.length === 0 ? 'disabled' : ''}>
             ${stationOptions}
           </select>
           <button type="button" id="histExportCsvBtn" class="flex items-center gap-1.5 px-4 py-2 rounded-xl bg-primary text-aqi-good font-title-card text-xs font-semibold hover:bg-abyssal-pine transition-colors">
@@ -185,22 +219,22 @@ export async function renderHistoricalAnalysis(container) {
     <section class="grid grid-cols-1 sm:grid-cols-3 gap-4">
       <div class="p-5 rounded-2xl bg-surface-white border border-border-subtle shadow-sm">
         <span class="font-label-micro text-xs text-text-muted uppercase">Window Mean</span>
-        <div class="font-telemetry-num-lg text-3xl font-bold text-primary mt-1">${escapeHtml(histPayload.summary.mean ?? 'N/A')} <span class="text-xs font-normal text-text-muted">${escapeHtml(metricUnit)}</span></div>
+        <div class="font-telemetry-num-lg text-3xl font-bold text-primary mt-1">${escapeHtml(summary.mean ?? 'N/A')} <span class="text-xs font-normal text-text-muted">${escapeHtml(metricUnit)}</span></div>
       </div>
       <div class="p-5 rounded-2xl bg-surface-white border border-border-subtle shadow-sm">
         <span class="font-label-micro text-xs text-text-muted uppercase">Peak Reading</span>
-        <div class="font-telemetry-num-lg text-3xl font-bold text-error mt-1">${escapeHtml(histPayload.summary.max ?? 'N/A')} <span class="text-xs font-normal text-text-muted">(${escapeHtml(histPayload.summary.peakLabel)})</span></div>
+        <div class="font-telemetry-num-lg text-3xl font-bold text-error mt-1">${escapeHtml(summary.max ?? 'N/A')} <span class="text-xs font-normal text-text-muted">(${escapeHtml(summary.peakLabel || '—')})</span></div>
       </div>
       <div class="p-5 rounded-2xl bg-surface-white border border-border-subtle shadow-sm">
         <span class="font-label-micro text-xs text-text-muted uppercase">Lowest Reading</span>
-        <div class="font-telemetry-num-lg text-3xl font-bold text-secondary mt-1">${escapeHtml(histPayload.summary.min ?? 'N/A')} <span class="text-xs font-normal text-text-muted">(${escapeHtml(histPayload.summary.minLabel)})</span></div>
+        <div class="font-telemetry-num-lg text-3xl font-bold text-secondary mt-1">${escapeHtml(summary.min ?? 'N/A')} <span class="text-xs font-normal text-text-muted">(${escapeHtml(summary.minLabel || '—')})</span></div>
       </div>
     </section>
 
     <section class="rounded-2xl bg-surface-white p-6 md:p-8 border border-border-subtle shadow-sm space-y-4">
       <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
         <div>
-          <h2 class="font-headline-md text-xl font-bold text-primary">${escapeHtml(histPayload.stationName)} — ${escapeHtml(state.historicalRange.toUpperCase())} Trend</h2>
+          <h2 class="font-headline-md text-xl font-bold text-primary">${escapeHtml(histPayload.stationName || activeStationId)} — ${escapeHtml(state.historicalRange.toUpperCase())} Trend</h2>
           <p class="font-label-micro text-xs text-text-muted">Hover over the chart to inspect individual data points • Unit: ${escapeHtml(metricUnit)}</p>
         </div>
         <div id="histHoverReadout" class="px-3 py-1.5 rounded-lg bg-abyssal-pine text-aqi-good font-label-micro text-xs">
@@ -261,21 +295,24 @@ export async function renderHistoricalAnalysis(container) {
   }
 
   container.querySelector('#histStationSelect')?.addEventListener('change', (e) => {
-    const st = STATIONS.find((s) => s.stationId === e.target.value);
+    const st = stations.find((s) => s.stationId === e.target.value);
     if (st) appState.selectStation(st.stationId, st.cityId);
   });
+
+  const rerenderView = () =>
+    renderHistoricalAnalysisView({ container, entry, generation, wasConnected });
 
   container.querySelectorAll('.hist-tf-btn').forEach((btn) => {
     btn.addEventListener('click', () => {
       appState.setState({ historicalRange: btn.getAttribute('data-tf') });
-      renderHistoricalAnalysis(container);
+      rerenderView();
     });
   });
 
   container.querySelectorAll('.hist-metric-btn').forEach((btn) => {
     btn.addEventListener('click', () => {
       appState.setState({ historicalMetric: btn.getAttribute('data-metric') });
-      renderHistoricalAnalysis(container);
+      rerenderView();
     });
   });
 
@@ -284,7 +321,7 @@ export async function renderHistoricalAnalysis(container) {
     const end = container.querySelector('#histEndDate')?.value;
     if (start && end && start <= end) {
       appState.setState({ dateRange: { start, end } });
-      renderHistoricalAnalysis(container);
+      rerenderView();
     }
   };
   container.querySelector('#histStartDate')?.addEventListener('change', onDateChange);
@@ -307,6 +344,25 @@ export async function renderHistoricalAnalysis(container) {
     ]);
     downloadCsvFile(`airindx-history-${histPayload.stationId}-${histPayload.range}.csv`, headers, rows);
   });
+}
 
-  return () => {};
+export async function renderHistoricalAnalysis(container) {
+  runContainerCleanup(container);
+  let entry = containerLifecycles.get(container);
+  if (!entry) {
+    entry = { seq: 0, generation: 0, disposedGeneration: -1 };
+    containerLifecycles.set(container, entry);
+  }
+
+  const generation = ++entry.generation;
+  const wasConnected = Boolean(container?.isConnected);
+
+  const cleanup = () => {
+    if (entry.generation !== generation || entry.disposedGeneration >= generation) return;
+    entry.disposedGeneration = generation;
+    entry.seq += 1;
+  };
+
+  await renderHistoricalAnalysisView({ container, entry, generation, wasConnected });
+  return cleanup;
 }

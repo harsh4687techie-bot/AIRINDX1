@@ -1,8 +1,9 @@
 import './styles/main.css';
 import { renderNavbar, bindNavbarEvents } from './components/Navbar.js';
 import { renderFooter } from './components/Footer.js';
-import { createRouter } from './router.js';
+import { createRouter, normalizeRoute } from './router.js';
 import { appState } from './state/appState.js';
+import { fetchNavbarTelemetry } from './services/telemetryCatalog.js';
 import { runContainerCleanup, registerContainerCleanup } from './utils/lifecycle.js';
 
 // Lazy-load page modules so heavy views (e.g. Three.js) load only when needed
@@ -37,32 +38,115 @@ const PAGE_ROUTES = {
   },
 };
 
-function mountApp() {
-  const root = document.getElementById('app');
-  if (!root) return;
+function buildHeaderKey({ path, state, context }) {
+  const st = context.station;
+  const cityIds = (context.cities || []).map((c) => c.cityId).join(',');
+  return [
+    path,
+    state.selectedCityId,
+    state.selectedStationId,
+    state.aqiStandard,
+    context.status,
+    context.dataType,
+    st?.stationId || '',
+    st?.city || '',
+    st?.aqi ?? '',
+    st?.category?.hex || '',
+    cityIds,
+  ].join('|');
+}
 
-  let activePath = '/';
-  let pageContainer = null;
+export function mountApp(root = typeof document !== 'undefined' ? document.getElementById('app') : null, { routes = PAGE_ROUTES } = {}) {
+  if (!root) return null;
+
+  let destroyed = false;
+  let activePath = normalizeRoute(window.location.hash);
+  let lastHeaderPath = activePath;
+  let lastHeaderKey = '';
+  let lastTelemetryKey = '';
+  let navbarSeq = 0;
+  let navbarContext = {
+    station: null,
+    cities: [],
+    dataType: 'simulated',
+    status: 'loading',
+  };
+
+  root.innerHTML = `
+    <a href="#page-content" class="sr-only focus:not-sr-only focus:fixed focus:top-3 focus:left-3 focus:z-[60] focus:px-4 focus:py-2 focus:rounded-lg focus:bg-primary focus:text-aqi-good focus:font-title-card focus:text-xs">
+      Skip to main content
+    </a>
+    ${renderNavbar({ currentPath: activePath, ...navbarContext })}
+    <main id="page-content" tabindex="-1" class="w-full pt-28 pb-16 px-4 sm:px-6 lg:px-8 max-w-[1600px] mx-auto space-y-8 focus:outline-none"></main>
+    ${renderFooter()}
+  `;
+
+  bindNavbarEvents(root, { cities: navbarContext.cities });
+  lastHeaderKey = buildHeaderKey({ path: activePath, state: appState.getState(), context: navbarContext });
+  const pageContainer = root.querySelector('#page-content');
+
+  const replaceHeaderIfChanged = ({ closeDrawer = false } = {}) => {
+    if (destroyed) return;
+    const nextKey = buildHeaderKey({ path: activePath, state: appState.getState(), context: navbarContext });
+    if (nextKey === lastHeaderKey) return;
+
+    const headerEl = root.querySelector('header');
+    if (!headerEl) return;
+    const wasDrawerOpen =
+      !closeDrawer && !headerEl.querySelector('#mobileNavDrawer')?.classList.contains('hidden');
+    const tmp = document.createElement('div');
+    tmp.innerHTML = renderNavbar({ currentPath: activePath, ...navbarContext });
+    const nextHeader = tmp.firstElementChild;
+    if (nextHeader) {
+      if (wasDrawerOpen) {
+        nextHeader.querySelector('#mobileNavDrawer')?.classList.remove('hidden');
+        nextHeader.querySelector('#mobileNavToggleBtn')?.setAttribute('aria-expanded', 'true');
+      }
+      headerEl.replaceWith(nextHeader);
+      bindNavbarEvents(root, { cities: navbarContext.cities });
+      lastHeaderKey = nextKey;
+    }
+  };
+
+  const syncNavbar = async () => {
+    const s = appState.getState();
+    const telemetryKey = `${s.selectedCityId}|${s.selectedStationId}|${s.aqiStandard}`;
+    if (telemetryKey === lastTelemetryKey && navbarContext.status === 'ready') {
+      return;
+    }
+
+    const seq = ++navbarSeq;
+    const res = await fetchNavbarTelemetry({
+      stationId: s.selectedStationId,
+      cityId: s.selectedCityId,
+      standard: s.aqiStandard,
+    });
+    if (destroyed || seq !== navbarSeq) return;
+
+    lastTelemetryKey = telemetryKey;
+    navbarContext = {
+      ...navbarContext,
+      station: res.station,
+      cities: res.cities.length > 0 ? res.cities : res.status === 'error' ? navbarContext.cities : [],
+      dataType: res.dataType,
+      status: res.status,
+    };
+    replaceHeaderIfChanged();
+  };
 
   const router = createRouter({
-    routes: PAGE_ROUTES,
+    routes,
     onRender: async (path, pageRenderer, isCurrent) => {
+      if (destroyed) return null;
+      const routeChanged = path !== lastHeaderPath;
       activePath = path;
-      if (pageContainer) runContainerCleanup(pageContainer);
+      lastHeaderPath = path;
+      runContainerCleanup(pageContainer);
+      replaceHeaderIfChanged({ closeDrawer: routeChanged });
+      syncNavbar();
 
-      root.innerHTML = `
-        <a href="#page-content" class="sr-only focus:not-sr-only focus:fixed focus:top-3 focus:left-3 focus:z-[60] focus:px-4 focus:py-2 focus:rounded-lg focus:bg-primary focus:text-aqi-good focus:font-title-card focus:text-xs">
-          Skip to main content
-        </a>
-        ${renderNavbar({ currentPath: path })}
-        <main id="page-content" tabindex="-1" class="w-full pt-28 pb-16 px-4 sm:px-6 lg:px-8 max-w-[1600px] mx-auto space-y-8 focus:outline-none"></main>
-        ${renderFooter()}
-      `;
-
-      bindNavbarEvents(root);
-      pageContainer = root.querySelector('#page-content');
       const cleanup = await pageRenderer(pageContainer);
-      if (!isCurrent()) {
+      if (destroyed || !isCurrent()) {
         if (typeof cleanup === 'function') cleanup();
         return null;
       }
@@ -77,7 +161,8 @@ function mountApp() {
   let prevStationId = appState.getState().selectedStationId;
   let prevStandard = appState.getState().aqiStandard;
 
-  appState.subscribe((next) => {
+  const unsubscribe = appState.subscribe((next) => {
+    if (destroyed) return;
     const coreChanged =
       next.selectedCityId !== prevCityId ||
       next.selectedStationId !== prevStationId ||
@@ -88,21 +173,19 @@ function mountApp() {
       prevStationId = next.selectedStationId;
       prevStandard = next.aqiStandard;
       router.renderRoute();
-    } else {
-      const headerEl = root.querySelector('header');
-      if (headerEl) {
-        const tmp = document.createElement('div');
-        tmp.innerHTML = renderNavbar({ currentPath: activePath });
-        const nextHeader = tmp.firstElementChild;
-        if (nextHeader) {
-          headerEl.replaceWith(nextHeader);
-          bindNavbarEvents(root);
-        }
-      }
     }
   });
 
   router.start();
+
+  return () => {
+    if (destroyed) return;
+    destroyed = true;
+    navbarSeq += 1;
+    unsubscribe();
+    router.destroy();
+    runContainerCleanup(pageContainer);
+  };
 }
 
 mountApp();

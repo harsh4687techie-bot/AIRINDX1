@@ -8,7 +8,6 @@
 import { escapeHtml } from '../utils/sanitize.js';
 import { renderIcon } from './Icons.js';
 import { AQI_STANDARDS } from '../data/aqiStandards.js';
-import { CITIES, STATIONS, computeStationForStandard } from '../data/mock/index.js';
 import { appState } from '../state/appState.js';
 
 export const NAV_ITEMS = [
@@ -21,14 +20,36 @@ export const NAV_ITEMS = [
   { path: '/comparison', label: 'Comparison' },
 ];
 
-export function renderNavbar({ currentPath = '/' } = {}) {
+let latestNavbarCities = [];
+
+export function renderNavbar({
+  currentPath = '/',
+  station = null,
+  cities = [],
+  dataType = 'simulated',
+  status = 'ready',
+} = {}) {
   const state = appState.getState();
-  const baseStation =
-    STATIONS.find((s) => s.stationId === state.selectedStationId) || STATIONS[0];
-  const computed = computeStationForStandard(baseStation, state.aqiStandard);
-  const dotHex = computed.category?.hex || '#F2994A';
-  const aqiText = computed.aqi ?? 'N/A';
+  latestNavbarCities = Array.isArray(cities) ? cities : [];
+
+  const dotHex = station?.category?.hex || (status === 'error' ? '#EB5757' : '#F2994A');
+  const aqiText = station?.aqi ?? 'N/A';
   const stdTag = state.aqiStandard === AQI_STANDARDS.US_EPA ? 'EPA' : 'CPCB';
+  const pillText = station
+    ? `${station.city} • ${aqiText} ${stdTag}`
+    : status === 'loading'
+      ? 'Loading telemetry...'
+      : status === 'error'
+        ? 'Telemetry unavailable'
+        : 'No active station';
+  const sourceBadgeText =
+    status === 'error'
+      ? 'Backend Unavailable'
+      : status === 'loading' && !station
+        ? 'Synchronizing Telemetry'
+        : dataType === 'simulated'
+          ? 'Simulated Demo Telemetry'
+          : 'Live Backend Telemetry';
 
   const desktopLinks = NAV_ITEMS.map((item) => {
     const isActive = item.path === currentPath;
@@ -54,11 +75,26 @@ export function renderNavbar({ currentPath = '/' } = {}) {
       } class="${classes}"><span>${escapeHtml(item.label)}</span>${renderIcon('chevron_right', 'w-4 h-4')}</a>`;
   }).join('');
 
-  const cityOptions = CITIES.map(
-    (c) =>
-      `<option value="${escapeHtml(c.cityId)}" ${c.cityId === state.selectedCityId ? 'selected' : ''
-      }>${escapeHtml(c.name)}, ${escapeHtml(c.state)}</option>`
-  ).join('');
+  const cityOptions =
+    latestNavbarCities.length > 0
+      ? latestNavbarCities
+          .map(
+            (c) =>
+              `<option value="${escapeHtml(c.cityId)}" ${
+                c.cityId === state.selectedCityId || c.defaultStationId === state.selectedStationId
+                  ? 'selected'
+                  : ''
+              }>${escapeHtml(c.name)}${c.state ? `, ${escapeHtml(c.state)}` : ''}</option>`
+          )
+          .join('')
+      : `<option value="">${
+          status === 'loading'
+            ? 'Loading cities...'
+            : status === 'error'
+              ? 'Cities unavailable'
+              : 'No cities available'
+        }</option>`;
+  const citySelectDisabled = latestNavbarCities.length === 0 ? 'disabled' : '';
 
   return `
     <header class="fixed top-0 left-0 right-0 z-50 bg-surface-white/90 backdrop-blur-xl border-b border-border-subtle shadow-[0_2px_12px_rgba(16,37,31,0.03)]">
@@ -78,8 +114,8 @@ export function renderNavbar({ currentPath = '/' } = {}) {
             </div>
           </a>
           <div class="hidden 2xl:flex items-center gap-2 px-3 py-1.5 bg-surface-container-low border border-border-subtle rounded-full">
-            <span class="w-2 h-2 rounded-full bg-aqi-moderate"></span>
-            <span class="font-label-micro text-[11px] text-text-muted">Simulated Demo Telemetry</span>
+            <span class="w-2 h-2 rounded-full ${status === 'error' ? 'bg-error' : 'bg-aqi-moderate'}"></span>
+            <span class="font-label-micro text-[11px] text-text-muted">${escapeHtml(sourceBadgeText)}</span>
           </div>
         </div>
 
@@ -93,8 +129,9 @@ export function renderNavbar({ currentPath = '/' } = {}) {
           <label class="sr-only" for="globalCitySelect">Select active city</label>
           <select
             id="globalCitySelect"
-            class="hidden md:block bg-pearl-bg border border-border-subtle rounded-full px-3 py-1.5 font-body-sm text-xs text-on-surface cursor-pointer focus:outline-none focus:ring-2 focus:ring-secondary/40"
+            class="hidden md:block bg-pearl-bg border border-border-subtle rounded-full px-3 py-1.5 font-body-sm text-xs text-on-surface cursor-pointer focus:outline-none focus:ring-2 focus:ring-secondary/40 disabled:opacity-60"
             aria-label="Active City"
+            ${citySelectDisabled}
           >
             ${cityOptions}
           </select>
@@ -111,7 +148,7 @@ export function renderNavbar({ currentPath = '/' } = {}) {
 
           <div class="hidden sm:flex items-center gap-2 px-3 py-1.5 rounded-full bg-surface-white border border-border-subtle shadow-xs">
             <span class="w-2.5 h-2.5 rounded-full" style="background-color: ${escapeHtml(dotHex)};"></span>
-            <span class="font-label-micro text-xs text-on-surface font-semibold whitespace-nowrap">${escapeHtml(computed.city)} • ${escapeHtml(aqiText)} ${escapeHtml(stdTag)}</span>
+            <span class="font-label-micro text-xs text-on-surface font-semibold whitespace-nowrap">${escapeHtml(pillText)}</span>
           </div>
 
           <button
@@ -130,7 +167,7 @@ export function renderNavbar({ currentPath = '/' } = {}) {
       <div id="mobileNavDrawer" class="hidden lg:hidden bg-surface-white border-t border-border-subtle px-4 py-4 space-y-3 shadow-lg">
         <div class="md:hidden">
           <label class="block font-label-micro text-[10px] text-text-muted uppercase mb-1" for="mobileCitySelect">Active City</label>
-          <select id="mobileCitySelect" class="w-full bg-pearl-bg border border-border-subtle rounded-xl px-3 py-2 font-body-sm text-sm text-on-surface">
+          <select id="mobileCitySelect" class="w-full bg-pearl-bg border border-border-subtle rounded-xl px-3 py-2 font-body-sm text-sm text-on-surface disabled:opacity-60" ${citySelectDisabled}>
             ${cityOptions}
           </select>
         </div>
@@ -142,12 +179,13 @@ export function renderNavbar({ currentPath = '/' } = {}) {
   `;
 }
 
-export function bindNavbarEvents(root) {
+export function bindNavbarEvents(root, { cities = latestNavbarCities } = {}) {
   const toggleBtn = root.querySelector('#mobileNavToggleBtn');
   const drawer = root.querySelector('#mobileNavDrawer');
   const citySelect = root.querySelector('#globalCitySelect');
   const mobileCitySelect = root.querySelector('#mobileCitySelect');
   const standardSelect = root.querySelector('#globalStandardSelect');
+  const availableCities = Array.isArray(cities) ? cities : [];
 
   if (toggleBtn && drawer) {
     toggleBtn.addEventListener('click', () => {
@@ -158,7 +196,7 @@ export function bindNavbarEvents(root) {
   }
 
   const handleCityChange = (cityId) => {
-    const city = CITIES.find((c) => c.cityId === cityId);
+    const city = availableCities.find((c) => c.cityId === cityId);
     if (city) {
       appState.selectCity(city.cityId, city.defaultStationId);
     }

@@ -12,14 +12,9 @@ import {
 import { STATIONS, computeStationForStandard } from './stations.js';
 import { getHistoricalSeries } from './history.js';
 import { sanitizeUserInput } from '../../utils/sanitize.js';
+import { QUICK_PROMPTS } from '../../constants/assistantPrompts.js';
 
-export const QUICK_PROMPTS = [
-  'Is it safe to exercise outdoors right now?',
-  'Explain the dominant pollutant and current AQI value.',
-  'What are the 24-hour historical trends for this station?',
-  'Compare this station with nearby cities.',
-  'What practical steps reduce indoor particulate exposure?',
-];
+export { QUICK_PROMPTS };
 
 const INJECTION_PATTERNS = [
   /ignore (all|previous|prior) instructions/i,

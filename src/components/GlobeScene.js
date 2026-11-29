@@ -141,40 +141,46 @@ export function mountGlobeScene(
   earthGroup.add(markerGroup);
 
   const rings = [];
-  stations.forEach((st) => {
-    const pos = latLongToVector3(st.lat, st.lon, 1.01);
-    const pinMesh = new THREE.Mesh(
-      new THREE.SphereGeometry(0.024, 12, 12),
-      new THREE.MeshBasicMaterial({ color: st.color })
-    );
-    pinMesh.position.copy(pos);
-    markerGroup.add(pinMesh);
+  if (stations.length > 0) {
+    const sharedPinGeo = new THREE.SphereGeometry(0.024, 12, 12);
+    const sharedRingGeo = new THREE.RingGeometry(0.028, 0.05, 20);
+    const lookTarget = new THREE.Vector3();
+    const lineEnd = new THREE.Vector3();
 
-    const ringMesh = new THREE.Mesh(
-      new THREE.RingGeometry(0.028, 0.05, 20),
-      new THREE.MeshBasicMaterial({
+    stations.forEach((st) => {
+      const pos = latLongToVector3(st.lat, st.lon, 1.01);
+      const pinMesh = new THREE.Mesh(
+        sharedPinGeo,
+        new THREE.MeshBasicMaterial({ color: st.color })
+      );
+      pinMesh.position.copy(pos);
+      markerGroup.add(pinMesh);
+
+      const ringMesh = new THREE.Mesh(
+        sharedRingGeo,
+        new THREE.MeshBasicMaterial({
+          color: st.color,
+          side: THREE.DoubleSide,
+          transparent: true,
+          opacity: 0.85,
+        })
+      );
+      ringMesh.position.copy(pos);
+      lookTarget.copy(pos).multiplyScalar(2);
+      ringMesh.lookAt(lookTarget);
+      markerGroup.add(ringMesh);
+      rings.push({ mesh: ringMesh });
+
+      lineEnd.copy(pos).multiplyScalar(1.08);
+      const lineGeo = new THREE.BufferGeometry().setFromPoints([pos, lineEnd.clone()]);
+      const lineMat = new THREE.LineBasicMaterial({
         color: st.color,
-        side: THREE.DoubleSide,
         transparent: true,
-        opacity: 0.85,
-      })
-    );
-    ringMesh.position.copy(pos);
-    ringMesh.lookAt(pos.clone().multiplyScalar(2));
-    markerGroup.add(ringMesh);
-    rings.push({ mesh: ringMesh });
-
-    const lineGeo = new THREE.BufferGeometry().setFromPoints([
-      pos,
-      pos.clone().multiplyScalar(1.08),
-    ]);
-    const lineMat = new THREE.LineBasicMaterial({
-      color: st.color,
-      transparent: true,
-      opacity: 0.75,
+        opacity: 0.75,
+      });
+      markerGroup.add(new THREE.Line(lineGeo, lineMat));
     });
-    markerGroup.add(new THREE.Line(lineGeo, lineMat));
-  });
+  }
 
   const orbitCurve = new THREE.EllipseCurve(0, 0, 1.35, 1.35, 0, 2 * Math.PI, false, 0);
   const orbitPoints = orbitCurve.getPoints(80);
@@ -200,12 +206,31 @@ export function mountGlobeScene(
   );
   earthGroup.add(satMesh);
 
+  let isDisposed = false;
   let isDragging = false;
   let prevMousePos = { x: 0, y: 0 };
   let targetRotationX = (focusLat / 90) * 0.65;
   let targetRotationY = -((focusLon + 90) * (Math.PI / 180));
 
-  function applyMode(mode) {
+  const xAxis = new THREE.Vector3(1, 0, 0);
+  const yAxis = new THREE.Vector3(0, 1, 0);
+  const clock = new THREE.Clock();
+  let frameId = null;
+
+  const updateSatPosition = (satAngle) => {
+    satMesh.position
+      .set(Math.cos(satAngle) * 1.35, 0, Math.sin(satAngle) * 1.35)
+      .applyAxisAngle(xAxis, Math.PI / 4)
+      .applyAxisAngle(yAxis, Math.PI / 6);
+  };
+
+  const renderFrame = () => {
+    if (isDisposed) return;
+    renderer.render(scene, camera);
+  };
+
+  function applyMode(mode, { renderIfReduced = true } = {}) {
+    if (isDisposed) return;
     if (mode === 'aerosol') {
       wireMat.opacity = 0.08;
       atmosMesh.scale.set(1.06, 1.06, 1.06);
@@ -222,38 +247,48 @@ export function mountGlobeScene(
       markerGroup.visible = true;
       orbitLine.visible = true;
     }
+    if (renderIfReduced && prefersReducedMotion) renderFrame();
   }
-  applyMode(initialMode);
+  applyMode(initialMode, { renderIfReduced: false });
 
   container.style.cursor = 'grab';
 
   const onMouseDown = (e) => {
+    if (isDisposed) return;
     isDragging = true;
     prevMousePos = { x: e.clientX, y: e.clientY };
     container.style.cursor = 'grabbing';
   };
 
   const onMouseMove = (e) => {
-    if (!isDragging) return;
+    if (isDisposed || !isDragging) return;
     targetRotationY += (e.clientX - prevMousePos.x) * 0.005;
     targetRotationX = Math.max(
       -1.2,
       Math.min(1.2, targetRotationX + (e.clientY - prevMousePos.y) * 0.005)
     );
     prevMousePos = { x: e.clientX, y: e.clientY };
+    if (prefersReducedMotion) {
+      earthGroup.rotation.y = targetRotationY;
+      earthGroup.rotation.x = targetRotationX;
+      renderFrame();
+    }
   };
 
   const onMouseUp = () => {
+    if (isDisposed) return;
     isDragging = false;
     container.style.cursor = 'grab';
   };
 
   const onResize = () => {
+    if (isDisposed) return;
     const w = container.clientWidth || 420;
     const h = container.clientHeight || 360;
     camera.aspect = w / h;
     camera.updateProjectionMatrix();
     renderer.setSize(w, h);
+    if (prefersReducedMotion) renderFrame();
   };
 
   container.addEventListener('mousedown', onMouseDown);
@@ -261,59 +296,91 @@ export function mountGlobeScene(
   window.addEventListener('mouseup', onMouseUp);
   window.addEventListener('resize', onResize);
 
-  const clock = new THREE.Clock();
-  let frameId = null;
-
   const animate = () => {
+    if (isDisposed) return;
     frameId = requestAnimationFrame(animate);
     const elapsedTime = clock.getElapsedTime();
 
-    if (!isDragging && !prefersReducedMotion) {
+    if (!isDragging) {
       targetRotationY += 0.0012;
     }
 
     earthGroup.rotation.y += (targetRotationY - earthGroup.rotation.y) * 0.08;
     earthGroup.rotation.x += (targetRotationX - earthGroup.rotation.x) * 0.08;
 
-    if (!prefersReducedMotion) {
-      rings.forEach((r, idx) => {
-        const scale = 1 + Math.sin(elapsedTime * 3 + idx) * 0.35;
-        r.mesh.scale.set(scale, scale, scale);
-        r.mesh.material.opacity = Math.max(0.1, 0.9 - (scale - 1) * 1.5);
-      });
-    }
+    rings.forEach((r, idx) => {
+      const scale = 1 + Math.sin(elapsedTime * 3 + idx) * 0.35;
+      r.mesh.scale.set(scale, scale, scale);
+      r.mesh.material.opacity = Math.max(0.1, 0.9 - (scale - 1) * 1.5);
+    });
 
-    const satAngle = prefersReducedMotion ? 0.6 : elapsedTime * 0.45;
-    satMesh.position
-      .set(Math.cos(satAngle) * 1.35, 0, Math.sin(satAngle) * 1.35)
-      .applyAxisAngle(new THREE.Vector3(1, 0, 0), Math.PI / 4)
-      .applyAxisAngle(new THREE.Vector3(0, 1, 0), Math.PI / 6);
-
-    renderer.render(scene, camera);
+    updateSatPosition(elapsedTime * 0.45);
+    renderFrame();
   };
 
-  animate();
+  if (prefersReducedMotion) {
+    earthGroup.rotation.y = targetRotationY;
+    earthGroup.rotation.x = targetRotationX;
+    updateSatPosition(0.6);
+    renderFrame();
+  } else {
+    animate();
+  }
 
   const cleanup = () => {
-    if (frameId !== null) cancelAnimationFrame(frameId);
+    if (isDisposed) return;
+    isDisposed = true;
+    isDragging = false;
+    if (frameId !== null) {
+      cancelAnimationFrame(frameId);
+      frameId = null;
+    }
     container.removeEventListener('mousedown', onMouseDown);
     window.removeEventListener('mousemove', onMouseMove);
     window.removeEventListener('mouseup', onMouseUp);
     window.removeEventListener('resize', onResize);
+    container.style.cursor = '';
+
+    const geometries = new Set();
+    const materials = new Set();
+    const textures = new Set();
     scene.traverse((obj) => {
-      if (obj.geometry) obj.geometry.dispose();
-      if (obj.material) {
-        if (Array.isArray(obj.material)) obj.material.forEach((m) => m.dispose());
-        else obj.material.dispose();
-      }
+      if (obj.geometry) geometries.add(obj.geometry);
+      const mats = Array.isArray(obj.material)
+        ? obj.material
+        : obj.material
+          ? [obj.material]
+          : [];
+      mats.forEach((mat) => {
+        materials.add(mat);
+        Object.values(mat).forEach((val) => {
+          if (val && typeof val === 'object' && val.isTexture && typeof val.dispose === 'function') {
+            textures.add(val);
+          }
+        });
+      });
     });
-    renderer.dispose();
+
+    geometries.forEach((geo) => geo.dispose?.());
+    materials.forEach((mat) => mat.dispose?.());
+    textures.forEach((tex) => tex.dispose?.());
+    renderer.dispose?.();
+
+    if (renderer.domElement && renderer.domElement.parentNode === container) {
+      container.removeChild(renderer.domElement);
+    }
   };
 
   cleanup.setMode = applyMode;
   cleanup.focusCoords = (lat, lon) => {
+    if (isDisposed) return;
     targetRotationX = (lat / 90) * 0.65;
     targetRotationY = -((lon + 90) * (Math.PI / 180));
+    if (prefersReducedMotion) {
+      earthGroup.rotation.x = targetRotationX;
+      earthGroup.rotation.y = targetRotationY;
+      renderFrame();
+    }
   };
 
   return cleanup;

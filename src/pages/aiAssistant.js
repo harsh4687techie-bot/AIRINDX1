@@ -7,14 +7,25 @@
  */
 
 import { apiClient } from '../services/apiClient.js';
+import { fetchStationCatalog, normalizeStationRecord } from '../services/telemetryCatalog.js';
 import { ENV } from '../config/env.js';
 import { appState } from '../state/appState.js';
-import { STATIONS, QUICK_PROMPTS } from '../data/mock/index.js';
-import { renderLoadingState, renderProvenanceStrip } from '../components/States.js';
+import { QUICK_PROMPTS } from '../constants/assistantPrompts.js';
+import { renderLoadingState, renderErrorState, renderProvenanceStrip } from '../components/States.js';
 import { renderIcon } from '../components/Icons.js';
 import { escapeHtml, sanitizeUserInput } from '../utils/sanitize.js';
 import { getStandardDisplayLabel } from '../utils/formatters.js';
 import { runContainerCleanup } from '../utils/lifecycle.js';
+
+const containerLifecycles = new WeakMap();
+
+function disposeActiveView(entry) {
+  if (typeof entry?.activeViewCleanup === 'function') {
+    const disposeView = entry.activeViewCleanup;
+    entry.activeViewCleanup = null;
+    disposeView();
+  }
+}
 
 function renderAssistantCards(conversation) {
   if (!conversation || conversation.length === 0) {
@@ -106,46 +117,15 @@ function renderAssistantCards(conversation) {
     .join('');
 }
 
-const activeAssistantCleanups = new WeakMap();
-
-export async function renderAiAssistant(container) {
-  runContainerCleanup(container);
-  const prevSelfCleanup = activeAssistantCleanups.get(container);
-  if (typeof prevSelfCleanup === 'function') {
-    activeAssistantCleanups.delete(container);
-    prevSelfCleanup();
-  }
-  container.innerHTML = renderLoadingState('Synchronizing grounding telemetry for AI Copilot...');
-  const state = appState.getState();
-
-  let currentPayload;
-  try {
-    currentPayload = await apiClient.getCurrentAQI({
-      stationId: state.selectedStationId,
-      cityId: state.selectedCityId,
-      standard: state.aqiStandard,
-    });
-  } catch {
-    currentPayload = null;
-  }
-
-  const station = currentPayload?.station;
-  const stdLabel = getStandardDisplayLabel(state.aqiStandard, 'short');
-  const stationOptions = STATIONS.map(
-    (st) =>
-      `<option value="${escapeHtml(st.stationId)}" ${
-        st.stationId === state.selectedStationId ? 'selected' : ''
-      }>${escapeHtml(st.city)} — ${escapeHtml(st.name)}</option>`
-  ).join('');
-
-  container.innerHTML = `
+function buildAssistantHeaderHtml({ dataType, source, timestamp, stdLabel }) {
+  return `
     <div class="flex flex-wrap items-center justify-between gap-4 pb-2">
       <div class="space-y-1">
         <h1 class="font-headline-lg text-headline-md text-primary font-bold tracking-tight">AIRINDX Environmental AI Assistant</h1>
         ${renderProvenanceStrip({
-          dataType: 'simulated',
-          source: station?.source || 'Simulated Telemetry',
-          timestamp: station?.timestamp || '',
+          dataType,
+          source,
+          timestamp,
           standard: stdLabel,
         })}
       </div>
@@ -155,121 +135,141 @@ export async function renderAiAssistant(container) {
         </button>
       </div>
     </div>
-
-    <div class="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-      <aside class="lg:col-span-4 space-y-4">
-        <div class="bg-surface-white rounded-2xl p-5 border border-border-subtle shadow-sm space-y-4">
-          <div class="flex items-center justify-between">
-            <span class="font-title-card text-sm text-primary font-bold">Attached Grounding Station</span>
-            <span class="px-2 py-0.5 rounded-full bg-aqi-moderate/20 font-label-micro text-[10px] font-semibold text-on-surface">Simulated</span>
-          </div>
-
-          <div>
-            <label for="aiStationSelect" class="sr-only">Select Grounding Station</label>
-            <select id="aiStationSelect" class="w-full bg-pearl-bg border border-border-subtle rounded-xl px-3 py-2 text-xs text-on-surface">
-              ${stationOptions}
-            </select>
-          </div>
-
-          ${
-            station
-              ? `
-            <div class="p-3.5 bg-surface-container-low rounded-xl space-y-3">
-              <div class="flex items-center justify-between">
-                <div>
-                  <span class="font-headline-sm text-base font-bold text-primary block">${escapeHtml(station.city)}</span>
-                  <span class="font-label-micro text-[11px] text-text-muted">${escapeHtml(station.stationId)}</span>
-                </div>
-                <div class="text-right">
-                  <span class="font-telemetry-num-md text-2xl font-bold text-primary">${escapeHtml(station.aqi ?? 'N/A')}</span>
-                  <span class="font-label-micro text-[10px] block text-secondary uppercase">${escapeHtml(station.category?.label || 'Unavailable')}</span>
-                </div>
-              </div>
-              <div class="grid grid-cols-3 gap-2 text-center">
-                <div class="p-2 bg-surface-white rounded-md">
-                  <span class="font-label-micro text-[10px] text-text-muted block">PM2.5</span>
-                  <span class="font-label-micro text-xs font-bold text-on-surface">${escapeHtml(station.pollutants.pm25?.value ?? 'N/A')}</span>
-                </div>
-                <div class="p-2 bg-surface-white rounded-md">
-                  <span class="font-label-micro text-[10px] text-text-muted block">PBLH</span>
-                  <span class="font-label-micro text-xs font-bold text-on-surface">${escapeHtml(station.weather.pblHeightM)} m</span>
-                </div>
-                <div class="p-2 bg-surface-white rounded-md">
-                  <span class="font-label-micro text-[10px] text-text-muted block">Wind</span>
-                  <span class="font-label-micro text-xs font-bold text-on-surface">${escapeHtml(station.weather.windSpeedKmh)} km/h</span>
-                </div>
-              </div>
-            </div>
-          `
-              : '<p class="text-xs text-error">Station context unavailable.</p>'
-          }
-        </div>
-
-        <div class="p-4 rounded-2xl bg-primary text-white space-y-2 shadow-sm">
-          <div class="font-label-micro text-xs text-aqi-good font-bold uppercase">Gemini FastAPI Readiness</div>
-          <p class="font-body-sm text-xs text-white/80 leading-relaxed">
-            Server-side Gemini reasoning integrates via <code class="text-aqi-good">POST /api/v1/assistant/chat</code> on FastAPI. No API keys are stored in the browser.
-          </p>
-        </div>
-      </aside>
-
-      <section class="lg:col-span-8 flex flex-col bg-surface-white rounded-2xl border border-border-subtle shadow-sm min-h-[640px] overflow-hidden">
-        <div class="px-6 py-4 bg-surface-white border-b border-border-subtle flex items-center justify-between gap-4">
-          <div class="flex items-center gap-3">
-            <div class="w-10 h-10 rounded-xl bg-primary flex items-center justify-center text-aqi-good">
-              ${renderIcon('psychology_alt', 'w-5 h-5')}
-            </div>
-            <div>
-              <h2 class="font-headline-sm text-base text-primary font-bold">AIRINDX Grounded Copilot</h2>
-              <p class="font-label-micro text-xs text-text-muted">Context: ${escapeHtml(station?.name || 'Unavailable')}</p>
-            </div>
-          </div>
-          <button type="button" id="aiClearChatBtn" class="px-3 py-1.5 rounded-lg hover:bg-surface-container-low text-text-muted hover:text-primary font-label-micro text-xs flex items-center gap-1">
-            ${renderIcon('delete_sweep', 'w-4 h-4')}
-            <span>Clear</span>
-          </button>
-        </div>
-
-        <div id="aiChatThread" class="flex-1 p-6 space-y-5 overflow-y-auto max-h-[520px]">
-          ${renderAssistantCards(state.aiConversation)}
-        </div>
-
-        <div id="aiTypingIndicator" class="hidden px-6 pb-3 items-center gap-2 font-label-micro text-xs text-secondary" role="status" aria-live="polite">
-          <span class="w-2 h-2 rounded-full bg-secondary animate-ping"></span>
-          <span>Evaluating station telemetry &amp; generating grounded briefing...</span>
-        </div>
-
-        <div class="px-6 pt-3 pb-2 border-t border-border-subtle flex items-center gap-2 overflow-x-auto scrollbar-none">
-          <span class="font-label-micro text-[10px] text-text-muted uppercase flex-shrink-0">Prompts:</span>
-          ${QUICK_PROMPTS.map(
-            (q) =>
-              `<button type="button" data-ai-prompt="${escapeHtml(q)}" class="ai-quick-prompt px-3 py-1.5 rounded-full font-label-micro text-xs bg-pearl-bg hover:bg-surface-container text-on-surface whitespace-nowrap border border-border-subtle">${escapeHtml(q)}</button>`
-          ).join('')}
-        </div>
-
-        <div class="p-4 sm:p-6 bg-surface-white space-y-2">
-          <form id="aiPromptForm" class="flex items-center bg-pearl-bg rounded-2xl p-2 border border-border-subtle focus-within:border-secondary">
-            <label for="aiPromptInput" class="sr-only">Ask AIRINDX Copilot</label>
-            <input id="aiPromptInput" type="text" maxlength="600" placeholder="Ask about AQI, pollutant risks, trends, or exposure steps..." class="flex-1 bg-transparent border-0 outline-none px-3 py-2 text-sm text-on-surface placeholder:text-text-muted" />
-            <button type="submit" id="aiSendBtn" class="px-4 py-2 rounded-xl bg-primary text-aqi-good font-title-card text-xs font-semibold hover:bg-abyssal-pine transition-colors flex items-center gap-1.5">
-              <span>Analyze</span>
-              ${renderIcon('send', 'w-4 h-4')}
-            </button>
-          </form>
-          <p class="font-label-micro text-[11px] text-text-muted">
-            Disclaimer: Informational environmental guidance only — not personal medical advice.
-          </p>
-        </div>
-      </section>
-    </div>
   `;
+}
 
+function buildGroundingSidebarHtml({ station, stations, selectedStationId, dataType }) {
+  const stationOptions =
+    stations.length > 0
+      ? stations
+          .map(
+            (st) =>
+              `<option value="${escapeHtml(st.stationId)}" ${
+                st.stationId === selectedStationId ? 'selected' : ''
+              }>${escapeHtml(st.city)} — ${escapeHtml(st.name)}</option>`
+          )
+          .join('')
+      : '<option value="">No stations available</option>';
+
+  const stationSummaryHtml = station
+    ? `
+      <div class="p-3.5 bg-surface-container-low rounded-xl space-y-3">
+        <div class="flex items-center justify-between">
+          <div>
+            <span class="font-headline-sm text-base font-bold text-primary block">${escapeHtml(station.city)}</span>
+            <span class="font-label-micro text-[11px] text-text-muted">${escapeHtml(station.stationId)}</span>
+          </div>
+          <div class="text-right">
+            <span class="font-telemetry-num-md text-2xl font-bold text-primary">${escapeHtml(station.aqi ?? 'N/A')}</span>
+            <span class="font-label-micro text-[10px] block text-secondary uppercase">${escapeHtml(station.category?.label || 'Unavailable')}</span>
+          </div>
+        </div>
+        <div class="grid grid-cols-3 gap-2 text-center">
+          <div class="p-2 bg-surface-white rounded-md">
+            <span class="font-label-micro text-[10px] text-text-muted block">PM2.5</span>
+            <span class="font-label-micro text-xs font-bold text-on-surface">${escapeHtml(station.pollutants?.pm25?.value ?? 'N/A')}</span>
+          </div>
+          <div class="p-2 bg-surface-white rounded-md">
+            <span class="font-label-micro text-[10px] text-text-muted block">PBLH</span>
+            <span class="font-label-micro text-xs font-bold text-on-surface">${escapeHtml(typeof station.weather?.pblHeightM === 'number' ? `${station.weather.pblHeightM} m` : 'N/A')}</span>
+          </div>
+          <div class="p-2 bg-surface-white rounded-md">
+            <span class="font-label-micro text-[10px] text-text-muted block">Wind</span>
+            <span class="font-label-micro text-xs font-bold text-on-surface">${escapeHtml(typeof station.weather?.windSpeedKmh === 'number' ? `${station.weather.windSpeedKmh} km/h` : 'N/A')}</span>
+          </div>
+        </div>
+      </div>
+    `
+    : '<p class="text-xs text-error">Station context unavailable.</p>';
+
+  return `
+    <aside class="lg:col-span-4 space-y-4">
+      <div class="bg-surface-white rounded-2xl p-5 border border-border-subtle shadow-sm space-y-4">
+        <div class="flex items-center justify-between">
+          <span class="font-title-card text-sm text-primary font-bold">Attached Grounding Station</span>
+          <span class="px-2 py-0.5 rounded-full bg-aqi-moderate/20 font-label-micro text-[10px] font-semibold text-on-surface">${escapeHtml(dataType === 'simulated' ? 'Simulated' : 'Live')}</span>
+        </div>
+
+        <div>
+          <label for="aiStationSelect" class="sr-only">Select Grounding Station</label>
+          <select id="aiStationSelect" class="w-full bg-pearl-bg border border-border-subtle rounded-xl px-3 py-2 text-xs text-on-surface disabled:opacity-60" ${stations.length === 0 ? 'disabled' : ''}>
+            ${stationOptions}
+          </select>
+        </div>
+
+        ${stationSummaryHtml}
+      </div>
+
+      <div class="p-4 rounded-2xl bg-primary text-white space-y-2 shadow-sm">
+        <div class="font-label-micro text-xs text-aqi-good font-bold uppercase">Gemini FastAPI Readiness</div>
+        <p class="font-body-sm text-xs text-white/80 leading-relaxed">
+          Server-side Gemini reasoning integrates via <code class="text-aqi-good">POST /api/v1/assistant/chat</code> on FastAPI. No API keys are stored in the browser.
+        </p>
+      </div>
+    </aside>
+  `;
+}
+
+function buildChatWorkspaceHtml({ station, conversation }) {
+  return `
+    <section class="lg:col-span-8 flex flex-col bg-surface-white rounded-2xl border border-border-subtle shadow-sm min-h-[640px] overflow-hidden">
+      <div class="px-6 py-4 bg-surface-white border-b border-border-subtle flex items-center justify-between gap-4">
+        <div class="flex items-center gap-3">
+          <div class="w-10 h-10 rounded-xl bg-primary flex items-center justify-center text-aqi-good">
+            ${renderIcon('psychology_alt', 'w-5 h-5')}
+          </div>
+          <div>
+            <h2 class="font-headline-sm text-base text-primary font-bold">AIRINDX Grounded Copilot</h2>
+            <p class="font-label-micro text-xs text-text-muted">Context: ${escapeHtml(station?.name || 'Unavailable')}</p>
+          </div>
+        </div>
+        <button type="button" id="aiClearChatBtn" class="px-3 py-1.5 rounded-lg hover:bg-surface-container-low text-text-muted hover:text-primary font-label-micro text-xs flex items-center gap-1">
+          ${renderIcon('delete_sweep', 'w-4 h-4')}
+          <span>Clear</span>
+        </button>
+      </div>
+
+      <div id="aiChatThread" class="flex-1 p-6 space-y-5 overflow-y-auto max-h-[520px]">
+        ${renderAssistantCards(conversation)}
+      </div>
+
+      <div id="aiTypingIndicator" class="hidden px-6 pb-3 items-center gap-2 font-label-micro text-xs text-secondary" role="status" aria-live="polite">
+        <span class="w-2 h-2 rounded-full bg-secondary animate-ping"></span>
+        <span>Evaluating station telemetry &amp; generating grounded briefing...</span>
+      </div>
+
+      <div class="px-6 pt-3 pb-2 border-t border-border-subtle flex items-center gap-2 overflow-x-auto scrollbar-none">
+        <span class="font-label-micro text-[10px] text-text-muted uppercase flex-shrink-0">Prompts:</span>
+        ${QUICK_PROMPTS.map(
+          (q) =>
+            `<button type="button" data-ai-prompt="${escapeHtml(q)}" class="ai-quick-prompt px-3 py-1.5 rounded-full font-label-micro text-xs bg-pearl-bg hover:bg-surface-container text-on-surface whitespace-nowrap border border-border-subtle">${escapeHtml(q)}</button>`
+        ).join('')}
+      </div>
+
+      <div class="p-4 sm:p-6 bg-surface-white space-y-2">
+        <form id="aiPromptForm" class="flex items-center bg-pearl-bg rounded-2xl p-2 border border-border-subtle focus-within:border-secondary">
+          <label for="aiPromptInput" class="sr-only">Ask AIRINDX Copilot</label>
+          <input id="aiPromptInput" type="text" maxlength="600" placeholder="Ask about AQI, pollutant risks, trends, or exposure steps..." class="flex-1 bg-transparent border-0 outline-none px-3 py-2 text-sm text-on-surface placeholder:text-text-muted" />
+          <button type="submit" id="aiSendBtn" class="px-4 py-2 rounded-xl bg-primary text-aqi-good font-title-card text-xs font-semibold hover:bg-abyssal-pine transition-colors flex items-center gap-1.5">
+            <span>Analyze</span>
+            ${renderIcon('send', 'w-4 h-4')}
+          </button>
+        </form>
+        <p class="font-label-micro text-[11px] text-text-muted">
+          Disclaimer: Informational environmental guidance only — not personal medical advice.
+        </p>
+      </div>
+    </section>
+  `;
+}
+
+function createAssistantChatController({ container, stations, isStale }) {
   const threadEl = container.querySelector('#aiChatThread');
   const typingEl = container.querySelector('#aiTypingIndicator');
   const inputEl = container.querySelector('#aiPromptInput');
   const pendingTimers = new Set();
   const buttonTimers = new WeakMap();
-  let isDisposed = false;
+  let querySeq = 0;
 
   const clearPendingTimers = () => {
     pendingTimers.forEach((timerId) => clearTimeout(timerId));
@@ -277,7 +277,7 @@ export async function renderAiAssistant(container) {
   };
 
   const isButtonActive = (btn) =>
-    !isDisposed && Boolean(btn && container.contains(btn) && threadEl?.contains(btn));
+    !isStale() && Boolean(btn && container.contains(btn) && threadEl?.contains(btn));
 
   const showCopyFeedback = (btn, labelText) => {
     if (!isButtonActive(btn)) return;
@@ -293,7 +293,7 @@ export async function renderAiAssistant(container) {
     const timerId = setTimeout(() => {
       pendingTimers.delete(timerId);
       buttonTimers.delete(btn);
-      if (isDisposed || !threadEl?.contains(lbl)) return;
+      if (isStale() || !threadEl?.contains(lbl)) return;
       lbl.textContent = 'Copy';
       lbl.classList.add('sr-only');
     }, 1500);
@@ -302,7 +302,7 @@ export async function renderAiAssistant(container) {
   };
 
   const refreshThread = () => {
-    if (isDisposed || !threadEl) return;
+    if (isStale() || !threadEl) return;
     clearPendingTimers();
     threadEl.innerHTML = renderAssistantCards(appState.getState().aiConversation);
     threadEl.scrollTop = threadEl.scrollHeight;
@@ -310,8 +310,10 @@ export async function renderAiAssistant(container) {
   };
 
   const submitQuery = async (rawText) => {
+    if (isStale()) return;
     const clean = sanitizeUserInput(rawText, 600);
     if (!clean) return;
+    const qSeq = ++querySeq;
 
     const nowLabel = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
     appState.appendAIMessage({ role: 'user', text: clean, timeLabel: nowLabel });
@@ -330,6 +332,7 @@ export async function renderAiAssistant(container) {
         standard: curState.aqiStandard,
         history: curState.aiConversation.slice(-6),
       });
+      if (isStale() || qSeq !== querySeq) return;
 
       if (response.status === 'error') {
         appState.appendAIMessage({
@@ -341,17 +344,20 @@ export async function renderAiAssistant(container) {
         appState.appendAIMessage({ role: 'assistant', response });
       }
     } catch (err) {
+      if (isStale() || qSeq !== querySeq) return;
       appState.appendAIMessage({
         role: 'error',
         message: err.message || 'Backend unavailable. Retry or switch to local grounded mode.',
         failedQuery: clean,
       });
     } finally {
-      if (typingEl) {
-        typingEl.classList.add('hidden');
-        typingEl.classList.remove('flex');
+      if (!isStale() && qSeq === querySeq) {
+        if (typingEl) {
+          typingEl.classList.add('hidden');
+          typingEl.classList.remove('flex');
+        }
+        refreshThread();
       }
-      refreshThread();
     }
   };
 
@@ -404,12 +410,17 @@ export async function renderAiAssistant(container) {
   });
 
   container.querySelector('#aiClearChatBtn')?.addEventListener('click', () => {
+    querySeq += 1;
     appState.clearAIConversation();
+    if (typingEl) {
+      typingEl.classList.add('hidden');
+      typingEl.classList.remove('flex');
+    }
     refreshThread();
   });
 
   container.querySelector('#aiStationSelect')?.addEventListener('change', (e) => {
-    const st = STATIONS.find((s) => s.stationId === e.target.value);
+    const st = stations.find((s) => s.stationId === e.target.value);
     if (st) appState.selectStation(st.stationId, st.cityId);
   });
 
@@ -423,12 +434,112 @@ export async function renderAiAssistant(container) {
     }
   });
 
-  const cleanup = () => {
-    if (isDisposed) return;
-    isDisposed = true;
-    activeAssistantCleanups.delete(container);
+  return () => {
+    querySeq += 1;
     clearPendingTimers();
   };
-  activeAssistantCleanups.set(container, cleanup);
+}
+
+async function renderAiAssistantView({ container, entry, generation, wasConnected }) {
+  const isLifecycleActive = () =>
+    entry.generation === generation &&
+    entry.disposedGeneration < generation &&
+    (!wasConnected || container.isConnected);
+
+  if (!isLifecycleActive()) return;
+
+  disposeActiveView(entry);
+  const seq = ++entry.seq;
+  let viewDisposed = false;
+  const isStale = () => viewDisposed || !isLifecycleActive() || entry.seq !== seq;
+
+  container.innerHTML = renderLoadingState('Synchronizing grounding telemetry for AI Copilot...');
+  const state = appState.getState();
+
+  let currentPayload;
+  let stationCatalog;
+  try {
+    [currentPayload, stationCatalog] = await Promise.all([
+      apiClient.getCurrentAQI({
+        stationId: state.selectedStationId,
+        cityId: state.selectedCityId,
+        standard: state.aqiStandard,
+      }),
+      fetchStationCatalog({ client: apiClient, standard: state.aqiStandard }),
+    ]);
+  } catch (err) {
+    if (isStale()) return;
+    container.innerHTML = renderErrorState({
+      title: 'Unable to Load AI Assistant',
+      message: err.message || 'Station context request failed.',
+      retryId: 'retryAiBtn',
+    });
+    container.querySelector('#retryAiBtn')?.addEventListener('click', () => {
+      renderAiAssistantView({ container, entry, generation, wasConnected });
+    });
+    return;
+  }
+
+  if (isStale()) return;
+
+  const station = normalizeStationRecord(currentPayload?.station, state.aqiStandard);
+  const stations = stationCatalog?.stations || [];
+  const dataType = currentPayload?.dataType || station?.dataType || (apiClient.useMock ? 'simulated' : 'live');
+  const stdLabel = getStandardDisplayLabel(state.aqiStandard, 'short');
+
+  container.innerHTML = `
+    ${buildAssistantHeaderHtml({
+      dataType,
+      source: station?.source || currentPayload?.source || 'Telemetry Unavailable',
+      timestamp: station?.timestamp || currentPayload?.timestamp || '',
+      stdLabel,
+    })}
+    <div class="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+      ${buildGroundingSidebarHtml({
+        station,
+        stations,
+        selectedStationId: state.selectedStationId,
+        dataType,
+      })}
+      ${buildChatWorkspaceHtml({
+        station,
+        conversation: state.aiConversation,
+      })}
+    </div>
+  `;
+
+  const disposeController = createAssistantChatController({
+    container,
+    stations,
+    isStale,
+  });
+
+  entry.activeViewCleanup = () => {
+    if (viewDisposed) return;
+    viewDisposed = true;
+    disposeController();
+  };
+}
+
+export async function renderAiAssistant(container) {
+  runContainerCleanup(container);
+  let entry = containerLifecycles.get(container);
+  if (!entry) {
+    entry = { seq: 0, generation: 0, disposedGeneration: -1, activeViewCleanup: null };
+    containerLifecycles.set(container, entry);
+  }
+
+  disposeActiveView(entry);
+  const generation = ++entry.generation;
+  const wasConnected = Boolean(container?.isConnected);
+
+  const cleanup = () => {
+    if (entry.generation !== generation || entry.disposedGeneration >= generation) return;
+    entry.disposedGeneration = generation;
+    entry.seq += 1;
+    disposeActiveView(entry);
+  };
+
+  await renderAiAssistantView({ container, entry, generation, wasConnected });
   return cleanup;
 }
